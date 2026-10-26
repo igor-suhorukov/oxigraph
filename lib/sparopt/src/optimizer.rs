@@ -1575,7 +1575,11 @@ impl JoinReorderer<'_> {
                                 LeftJoinAlgorithm::HashBuildRightProbeLeft { keys: Vec::new() },
                             ),
                             keys,
-                            max_lateral_rows(left_estimate.cardinality),
+                            max_lateral_rows(
+                                left_estimate.cardinality,
+                                hash_estimate,
+                                self.estimator.seek_cost() + for_loop_estimate.cost,
+                            ),
                         );
                     }
                     return Self::hash_left_join(left, &left_types, right, expression, input_types);
@@ -1946,21 +1950,22 @@ impl JoinReorderer<'_> {
             #[cfg(feature = "sep-0006")]
             if step.is_for_loop {
                 // We keep the hash join plan in case the estimates are wrong
+                let hash_plan = self.plan_operand(
+                    &operands[step.operand],
+                    input_types,
+                    &HashSet::new(),
+                    input_types,
+                );
                 output = QueryExpression::adaptive_lateral(
                     output,
                     step.plan.expression.clone(),
-                    without_adaptive_laterals(
-                        self.plan_operand(
-                            &operands[step.operand],
-                            input_types,
-                            &HashSet::new(),
-                            input_types,
-                        )
-                        .expression
-                        .clone(),
-                    ),
+                    without_adaptive_laterals(hash_plan.expression.clone()),
                     join_key_variables(&output_types, &operands[step.operand].types, input_types),
-                    max_lateral_rows(step.left_cardinality),
+                    max_lateral_rows(
+                        step.left_cardinality,
+                        hash_plan.estimate,
+                        self.estimator.seek_cost() + step.plan.estimate.cost,
+                    ),
                 );
                 output_types.intersect_with(operands[step.operand].types.clone());
                 continue;
@@ -2154,11 +2159,20 @@ fn is_for_loop_join_useful(
 
 /// The number of left rows after which an adaptive lateral join switches to a hash join
 ///
-/// It is quite bigger than the estimate to avoid switching when the estimate is just a bit off.
+/// It is quite bigger than the estimate to avoid switching when the estimate is just a bit off, and no fewer than
+/// the rows whose lookups, at `for_loop_row_cost` each, cost what the hash join's right side does: switching
+/// sooner pays for the hash join more than the lookups it saves, however many rows the left side has, and a right
+/// side estimated huge -- a pattern of no bound term, of every quad -- is never read whole after a few
+/// thousand rows only.
 #[cfg(feature = "sep-0006")]
-fn max_lateral_rows(left_cardinality_estimate: f64) -> u64 {
+fn max_lateral_rows(
+    left_cardinality_estimate: f64,
+    hash_right: Estimate,
+    for_loop_row_cost: f64,
+) -> u64 {
     const MIN_MAX_LATERAL_ROWS: u64 = 10_000;
-    let max = (left_cardinality_estimate * 10.).ceil();
+    let break_even = (hash_right.cost + hash_right.cardinality) / for_loop_row_cost;
+    let max = (left_cardinality_estimate * 10.).max(break_even).ceil();
     if max.is_finite() && max < 1e18 {
         // We are in the bounds of u64
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -2847,6 +2861,35 @@ mod tests {
         let expression = optimize(Some(1_000_000.));
         assert!(
             matches!(expression, QueryExpression::Join { .. }),
+            "{expression:?}"
+        );
+    }
+
+    #[test]
+    fn adaptive_lateral_waits_for_the_break_even() {
+        // The hash join reads the 100,000 quads of ex:q, twice the cost of 100,000 lookups of a quad: the for-loop
+        // join keeps on for that many rows, not 10 times the 10 rows expected only
+        let expression = optimize(None);
+        assert!(
+            matches!(
+                expression,
+                QueryExpression::AdaptiveLateral {
+                    max_lateral_rows: 100_000,
+                    ..
+                }
+            ),
+            "{expression:?}"
+        );
+        // a lookup of a hundred rows' cost: the minimum
+        let expression = optimize(Some(100.));
+        assert!(
+            matches!(
+                expression,
+                QueryExpression::AdaptiveLateral {
+                    max_lateral_rows: 10_000,
+                    ..
+                }
+            ),
             "{expression:?}"
         );
     }
