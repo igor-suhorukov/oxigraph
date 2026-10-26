@@ -35,6 +35,9 @@
     :nested_bind_lateral_reordering
     :lateral_optional_service
     :lateral_zero_length_path
+    :lateral_one_or_more_path
+    :lateral_zero_length_path_node
+    :lateral_zero_length_path_values
     :filter_projection_scope
     :graph_minus_graph_variable
     :nested_optional_for_loop
@@ -177,6 +180,21 @@
     mf:name "Zero-length path is not converted to LATERAL with a bound endpoint" ;
     mf:action <lateral_zero_length_path_input.rq> ;
     mf:result <lateral_zero_length_path_output.rq> .
+
+:lateral_one_or_more_path rdf:type ox:QueryOptimizationTest ;
+    mf:name "One-or-more path is converted to LATERAL with a bound endpoint" ;
+    mf:action <lateral_one_or_more_path_input.rq> ;
+    mf:result <lateral_one_or_more_path_output.rq> .
+
+:lateral_zero_length_path_node rdf:type ox:QueryOptimizationTest ;
+    mf:name "Zero-length path is converted to LATERAL with an endpoint a triple pattern binds" ;
+    mf:action <lateral_zero_length_path_node_input.rq> ;
+    mf:result <lateral_zero_length_path_node_output.rq> .
+
+:lateral_zero_length_path_values rdf:type ox:QueryOptimizationTest ;
+    mf:name "Zero-length path is not converted to LATERAL with an endpoint VALUES binds" ;
+    mf:action <lateral_zero_length_path_values_input.rq> ;
+    mf:result <lateral_zero_length_path_values_output.rq> .
 
 :filter_projection_scope rdf:type ox:QueryOptimizationTest ;
     mf:name "Filter pushdown preserves subquery projection scope" ;

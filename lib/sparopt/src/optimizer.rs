@@ -10,6 +10,7 @@ use spargebra::algebra::PropertyPathExpression;
 use spargebra::term::{NamedNodePattern, TermPattern};
 use spargebra::vocab::sparql;
 use std::cmp::{max, min};
+use std::collections::HashSet;
 
 pub struct Optimizer;
 
@@ -856,6 +857,7 @@ impl Optimizer {
                     not_yet_reordered_ids[next_entry_id] = false; // It's now done
                     let mut output = to_reorder[next_entry_id].clone();
                     let mut output_types = to_reorder_types[next_entry_id].clone();
+                    let mut output_nodes = active_graph_nodes(&output);
                     // We look for an other child to join with that does not blow up the join cost
                     while let Some(next_id) = not_yet_reordered_ids
                         .iter()
@@ -872,6 +874,7 @@ impl Optimizer {
                                     &to_reorder[*i],
                                     input_types,
                                     &output_types,
+                                    &output_nodes,
                                 )
                             {
                                 estimate_lateral_cost(
@@ -900,8 +903,12 @@ impl Optimizer {
                         let next = to_reorder[next_id].clone();
                         #[cfg(feature = "sep-0006")]
                         {
-                            output = if is_fit_for_for_loop_join(&next, input_types, &output_types)
-                            {
+                            output = if is_fit_for_for_loop_join(
+                                &next,
+                                input_types,
+                                &output_types,
+                                &output_nodes,
+                            ) {
                                 QueryExpression::lateral(output, next)
                             } else {
                                 QueryExpression::join(
@@ -932,6 +939,7 @@ impl Optimizer {
                             );
                         }
                         output_types.intersect_with(to_reorder_types[next_id].clone());
+                        output_nodes.extend(active_graph_nodes(&to_reorder[next_id]));
                     }
                     output_cartesian_product_joins.push(output);
                 }
@@ -999,6 +1007,7 @@ impl Optimizer {
                                 &right_for_lateral,
                                 input_types,
                                 &left_types,
+                                &active_graph_nodes(&left),
                             ) {
                                 return QueryExpression::lateral(
                                     left,
@@ -1093,10 +1102,14 @@ impl Optimizer {
     }
 }
 
+/// Whether the expression can be evaluated once for each solution of the left side of a join, the variables of
+/// entry_types bound by that solution; entry_nodes, those of them the left side binds to nodes of the active graph
+/// (active_graph_nodes()).
 fn is_fit_for_for_loop_join(
     query_expression: &QueryExpression,
     global_input_types: &VariableTypes,
     entry_types: &VariableTypes,
+    entry_nodes: &HashSet<Variable>,
 ) -> bool {
     // TODO: think more about it
     match query_expression {
@@ -1105,11 +1118,11 @@ fn is_fit_for_for_loop_join(
             subject,
             path,
             object,
-        } => is_path_fit_for_for_loop_join(subject, path, object, entry_types),
+        } => is_path_fit_for_for_loop_join(subject, path, object, entry_types, entry_nodes),
         #[cfg(feature = "sep-0006")]
         QueryExpression::Lateral { left, right } => {
-            is_fit_for_for_loop_join(left, global_input_types, entry_types)
-                && is_fit_for_for_loop_join(right, global_input_types, entry_types)
+            is_fit_for_for_loop_join(left, global_input_types, entry_types, entry_nodes)
+                && is_fit_for_for_loop_join(right, global_input_types, entry_types, entry_nodes)
         }
         QueryExpression::LeftJoin {
             left,
@@ -1117,7 +1130,7 @@ fn is_fit_for_for_loop_join(
             expression,
             ..
         } => {
-            if !is_fit_for_for_loop_join(left, global_input_types, entry_types) {
+            if !is_fit_for_for_loop_join(left, global_input_types, entry_types, entry_nodes) {
                 return false;
             }
 
@@ -1138,17 +1151,18 @@ fn is_fit_for_for_loop_join(
 
             // We don't forget the final expression
             left_types.intersect_with(right_types);
-            is_expression_fit_for_for_loop_join(expression, &left_types, entry_types)
+            is_expression_fit_for_for_loop_join(expression, &left_types, entry_types, entry_nodes)
         }
         QueryExpression::Union { inner } => inner
             .iter()
-            .all(|i| is_fit_for_for_loop_join(i, global_input_types, entry_types)),
+            .all(|i| is_fit_for_for_loop_join(i, global_input_types, entry_types, entry_nodes)),
         QueryExpression::Filter { inner, expression } => {
-            is_fit_for_for_loop_join(inner, global_input_types, entry_types)
+            is_fit_for_for_loop_join(inner, global_input_types, entry_types, entry_nodes)
                 && is_expression_fit_for_for_loop_join(
                     expression,
                     &infer_query_expression_types(inner, global_input_types.clone()),
                     entry_types,
+                    entry_nodes,
                 )
         }
         QueryExpression::Extend {
@@ -1156,16 +1170,18 @@ fn is_fit_for_for_loop_join(
             expression,
             variable,
         } => {
-            is_fit_for_for_loop_join(inner, global_input_types, entry_types)
+            is_fit_for_for_loop_join(inner, global_input_types, entry_types, entry_nodes)
                 && entry_types.get(variable) == VariableType::UNDEF
                 && is_expression_fit_for_for_loop_join(
                     expression,
                     &infer_query_expression_types(inner, global_input_types.clone()),
                     entry_types,
+                    entry_nodes,
                 )
         }
         QueryExpression::Graph { inner, graph_name } => {
-            is_fit_for_for_loop_join(inner, global_input_types, entry_types)
+            // the nodes of the left side are those of another graph than this one's
+            is_fit_for_for_loop_join(inner, global_input_types, entry_types, &HashSet::new())
                 && if let NamedNodePattern::Variable(variable) = graph_name {
                     entry_types.get(variable) == VariableType::UNDEF
                 } else {
@@ -1189,16 +1205,89 @@ fn is_path_fit_for_for_loop_join(
     path: &PropertyPathExpression,
     object: &TermPattern,
     entry_types: &VariableTypes,
+    entry_nodes: &HashSet<Variable>,
 ) -> bool {
     // We don't want to set the left or right side of a zero-length path from
     // the input because it could be returned even if it is not a node in the
-    // active graph.
+    // active graph: only when the input binds it to such a node, as a triple
+    // pattern of the active graph does. A path of one step at least returns
+    // nodes of the graph only, whatever the input binds.
     if let (TermPattern::Variable(subject), TermPattern::Variable(object)) = (subject, object) {
-        can_path_match_zero_length(path)
-            && entry_types.get(subject) == VariableType::UNDEF
-            && entry_types.get(object) == VariableType::UNDEF
+        let unbound_or_node = |variable: &Variable| {
+            entry_types.get(variable) == VariableType::UNDEF || entry_nodes.contains(variable)
+        };
+        !can_path_match_zero_length(path) || (unbound_or_node(subject) && unbound_or_node(object))
     } else {
         true
+    }
+}
+
+/// The variables the expression binds in each of its solutions to a subject or an object of a triple of the active
+/// graph: those of its quad patterns without a graph of their own, through joins, the left sides of OPTIONALs and
+/// MINUSes, FILTERs, BINDs of other variables and every branch of a UNION, but not into a GRAPH.
+fn active_graph_nodes(query_expression: &QueryExpression) -> HashSet<Variable> {
+    match query_expression {
+        QueryExpression::QuadPattern {
+            subject,
+            object,
+            graph_name: None,
+            ..
+        } => [subject, object]
+            .into_iter()
+            .filter_map(|term| {
+                if let TermPattern::Variable(variable) = term {
+                    Some(variable.clone())
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        QueryExpression::Join { left, right, .. } => {
+            let mut nodes = active_graph_nodes(left);
+            nodes.extend(active_graph_nodes(right));
+            nodes
+        }
+        #[cfg(feature = "sep-0006")]
+        QueryExpression::Lateral { left, right } => {
+            let mut nodes = active_graph_nodes(left);
+            nodes.extend(active_graph_nodes(right));
+            nodes
+        }
+        QueryExpression::LeftJoin { left, .. } | QueryExpression::Minus { left, .. } => {
+            active_graph_nodes(left)
+        }
+        QueryExpression::Filter { inner, .. }
+        | QueryExpression::OrderBy { inner, .. }
+        | QueryExpression::Distinct { inner }
+        | QueryExpression::Reduced { inner }
+        | QueryExpression::Slice { inner, .. } => active_graph_nodes(inner),
+        QueryExpression::Extend {
+            inner, variable, ..
+        } => {
+            let mut nodes = active_graph_nodes(inner);
+            nodes.remove(variable);
+            nodes
+        }
+        QueryExpression::Project { inner, variables } => active_graph_nodes(inner)
+            .into_iter()
+            .filter(|variable| variables.contains(variable))
+            .collect(),
+        QueryExpression::Union { inner } => {
+            let mut branches = inner.iter().map(active_graph_nodes);
+            let Some(mut nodes) = branches.next() else {
+                return HashSet::new();
+            };
+            for branch in branches {
+                nodes.retain(|variable| branch.contains(variable));
+            }
+            nodes
+        }
+        QueryExpression::QuadPattern { .. }
+        | QueryExpression::Path { .. }
+        | QueryExpression::Graph { .. }
+        | QueryExpression::Values { .. }
+        | QueryExpression::Group { .. }
+        | QueryExpression::Service { .. } => HashSet::new(),
     }
 }
 
@@ -1244,6 +1333,7 @@ fn is_expression_fit_for_for_loop_join(
     expression: &Expression,
     input_types: &VariableTypes,
     entry_types: &VariableTypes,
+    entry_nodes: &HashSet<Variable>,
 ) -> bool {
     match expression {
         Expression::NamedNode(_) | Expression::Literal(_) => true,
@@ -1255,13 +1345,15 @@ fn is_expression_fit_for_for_loop_join(
         | Expression::Coalesce(inner)
         | Expression::FunctionCall(_, inner) => inner
             .iter()
-            .all(|e| is_expression_fit_for_for_loop_join(e, input_types, entry_types)),
+            .all(|e| is_expression_fit_for_for_loop_join(e, input_types, entry_types, entry_nodes)),
         Expression::If(a, b, c) => {
-            is_expression_fit_for_for_loop_join(a, input_types, entry_types)
-                && is_expression_fit_for_for_loop_join(b, input_types, entry_types)
-                && is_expression_fit_for_for_loop_join(c, input_types, entry_types)
+            is_expression_fit_for_for_loop_join(a, input_types, entry_types, entry_nodes)
+                && is_expression_fit_for_for_loop_join(b, input_types, entry_types, entry_nodes)
+                && is_expression_fit_for_for_loop_join(c, input_types, entry_types, entry_nodes)
         }
-        Expression::Exists(inner) => is_fit_for_for_loop_join(inner, input_types, entry_types),
+        Expression::Exists(inner) => {
+            is_fit_for_for_loop_join(inner, input_types, entry_types, entry_nodes)
+        }
     }
 }
 
