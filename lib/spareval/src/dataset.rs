@@ -199,6 +199,18 @@ pub trait QueryableDataset<'a>: Sized + 'a {
     fn internal_named_graph_count_estimate(&self) -> Result<Option<u64>, Self::Error> {
         Ok(None)
     }
+
+    /// Estimates the cost of one call of [`internal_quads_for_pattern`](Self::internal_quads_for_pattern) with bound
+    /// terms, in quads a scan returns in the same time.
+    ///
+    /// A nested loop join calls it for each solution of its left side, a hash join once per pattern: a dataset
+    /// whose lookups are costly (a query to a database or to a remote service each) makes the optimizer prefer
+    /// hash joins by returning their cost.
+    ///
+    /// Returns `None` if no estimate is available (the default): a lookup costs as much as a quad, as an index seek.
+    fn internal_lookup_cost_estimate(&self) -> Result<Option<f64>, Self::Error> {
+        Ok(None)
+    }
 }
 
 impl<'a> QueryableDataset<'a> for &'a Dataset {

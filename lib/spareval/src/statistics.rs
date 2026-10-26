@@ -236,6 +236,10 @@ impl<'a, D: QueryableDataset<'a>> Statistics for DatasetStatistics<'_, 'a, D> {
         }
         self.dataset.internal_named_graph_count_estimate().ok()?
     }
+
+    fn lookup_cost(&self) -> Option<f64> {
+        self.dataset.internal_lookup_cost_estimate().ok()?
+    }
 }
 
 #[derive(Eq, PartialEq, Hash)]

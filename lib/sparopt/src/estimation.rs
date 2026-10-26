@@ -8,7 +8,7 @@ use oxrdf::vocab::rdf;
 use spargebra::term::{NamedNodePattern, TermPattern};
 use spargebra::vocab::sparql;
 
-/// Cost of starting the evaluation of a pattern.
+/// Cost of starting the evaluation of a pattern, when the statistics give none (Statistics::lookup_cost()).
 ///
 /// A for-loop join pays it for each row of its left side: it is the price of the index seek.
 pub const SEEK_COST: f64 = 1.;
@@ -50,6 +50,15 @@ pub struct Estimator<'a> {
 impl<'a> Estimator<'a> {
     pub fn new(statistics: &'a dyn Statistics) -> Self {
         Self { statistics }
+    }
+
+    /// What a for-loop join pays for each row of its left side, in rows a scan reads: the dataset's lookup, or an
+    /// index seek's SEEK_COST
+    pub fn seek_cost(&self) -> f64 {
+        self.statistics
+            .lookup_cost()
+            .filter(|cost| cost.is_finite() && *cost >= 0.)
+            .unwrap_or(SEEK_COST)
     }
 
     /// Estimates the cardinality and cost of an expression evaluated with the variables bound in `input_types`.
@@ -131,7 +140,7 @@ impl<'a> Estimator<'a> {
                 Estimate::new(
                     left_estimate.cardinality * right_estimate.cardinality,
                     left_estimate.cost
-                        + left_estimate.cardinality * (SEEK_COST + right_estimate.cost),
+                        + left_estimate.cardinality * (self.seek_cost() + right_estimate.cost),
                 )
             }
             QueryExpression::LeftJoin {

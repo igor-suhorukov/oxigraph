@@ -39,6 +39,16 @@ pub trait Statistics {
     fn named_graph_count(&self) -> Option<u64> {
         None
     }
+
+    /// The cost of a lookup of the data with bound terms, in rows a scan reads in the same time: what a for-loop
+    /// join pays for each row of its left side before the right side's own rows.
+    ///
+    /// `None`: an index seek, as cheap as a row. A dataset whose lookups are queries of their own -- of a database
+    /// through SQL, of a remote service -- gives what one costs, so that a join reads a pattern whole rather than
+    /// look it up for more rows than pays.
+    fn lookup_cost(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// Statistics that know nothing, the optimizer only uses its heuristics.

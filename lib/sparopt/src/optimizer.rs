@@ -1,7 +1,7 @@
 use crate::algebra::{
     Expression, GroundTerm, JoinAlgorithm, LeftJoinAlgorithm, MinusAlgorithm, QueryExpression,
 };
-use crate::estimation::{Estimate, Estimator, SEEK_COST, filter_selectivity};
+use crate::estimation::{Estimate, Estimator, filter_selectivity};
 use crate::statistics::{NoStatistics, Statistics};
 use crate::type_inference::{
     VariableType, VariableTypes, infer_expression_type, infer_query_expression_types,
@@ -1548,8 +1548,11 @@ impl JoinReorderer<'_> {
                         matches!(left, QueryExpression::Values { .. }),
                         for_loop_estimate,
                         hash_estimate,
-                    ) && for_loop_join_cost(left_estimate, for_loop_estimate)
-                        <= hash_join_cost(left_estimate, hash_estimate)
+                    ) && for_loop_join_cost(
+                        left_estimate,
+                        for_loop_estimate,
+                        self.estimator.seek_cost(),
+                    ) <= hash_join_cost(left_estimate, hash_estimate)
                     {
                         // We keep the hash join plan in case the estimates are wrong
                         let keys = join_key_variables(
@@ -1837,7 +1840,8 @@ impl JoinReorderer<'_> {
         let for_loop_plan =
             self.plan_operand(&operands[operand], &state.types, &state.nodes, input_types);
         let hash_cost = hash_join_cost(left, hash_plan.estimate);
-        let for_loop_cost = for_loop_join_cost(left, for_loop_plan.estimate);
+        let for_loop_cost =
+            for_loop_join_cost(left, for_loop_plan.estimate, self.estimator.seek_cost());
         let mut new_state = JoinState {
             types: state.types.clone(),
             nodes: state
@@ -2130,8 +2134,10 @@ fn hash_join_cost(left: Estimate, right: Estimate) -> f64 {
     right.cost + left.cardinality + right.cardinality
 }
 
-fn for_loop_join_cost(left: Estimate, right: Estimate) -> f64 {
-    left.cardinality * (SEEK_COST + right.cost)
+/// The cost of a for-loop join: for each row of its left side, a lookup -- `seek`, the dataset's
+/// (Estimator::seek_cost()) -- and the right side's evaluation
+fn for_loop_join_cost(left: Estimate, right: Estimate, seek: f64) -> f64 {
+    left.cardinality * (seek + right.cost)
 }
 
 /// A for-loop join is only worth it if the bindings from the left side make the right side more selective
@@ -2744,6 +2750,112 @@ fn does_contain_exists(expression: &Expression) -> bool {
         | Expression::FunctionCall(_, e) => e.iter().any(does_contain_exists),
         Expression::If(a, b, c) => {
             does_contain_exists(a) || does_contain_exists(b) || does_contain_exists(c)
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "sep-0006")]
+mod tests {
+    use super::*;
+    use crate::statistics::{GraphScope, PredicateStatistics};
+    use oxrdf::{NamedNodeRef, TermRef};
+
+    const P: &str = "http://example.com/p";
+    const Q: &str = "http://example.com/q";
+
+    /// ?s ex:p ex:o matches 10 quads, ?s ex:q ?o 100,000: one for each subject
+    struct Lookups(Option<f64>);
+
+    impl Statistics for Lookups {
+        fn quad_count(
+            &self,
+            subject: Option<TermRef<'_>>,
+            predicate: Option<NamedNodeRef<'_>>,
+            object: Option<TermRef<'_>>,
+            _graph: GraphScope<'_>,
+        ) -> Option<u64> {
+            match (subject, predicate?.as_str(), object) {
+                (None, P, Some(_)) => Some(10),
+                (None, Q, None) => Some(100_000),
+                _ => None,
+            }
+        }
+
+        fn predicate_statistics(
+            &self,
+            predicate: NamedNodeRef<'_>,
+            _graph: GraphScope<'_>,
+        ) -> Option<PredicateStatistics> {
+            (predicate.as_str() == Q).then_some(PredicateStatistics {
+                triples: 100_000,
+                distinct_subjects: 100_000,
+                distinct_objects: 1_000,
+            })
+        }
+
+        fn lookup_cost(&self) -> Option<f64> {
+            self.0
+        }
+    }
+
+    fn variable(name: &'static str) -> TermPattern {
+        Variable::new_unchecked(name).into()
+    }
+
+    fn named_node(iri: &'static str) -> NamedNode {
+        NamedNode::new_unchecked(iri)
+    }
+
+    /// { ?s ex:p ex:o . ?s ex:q ?o } as the statistics estimate it
+    fn optimize(lookup_cost: Option<f64>) -> QueryExpression {
+        let join = QueryExpression::Join {
+            left: Box::new(QueryExpression::QuadPattern {
+                subject: variable("s"),
+                predicate: named_node(P).into(),
+                object: named_node("http://example.com/o").into(),
+                graph_name: None,
+            }),
+            right: Box::new(QueryExpression::QuadPattern {
+                subject: variable("s"),
+                predicate: named_node(Q).into(),
+                object: variable("o"),
+                graph_name: None,
+            }),
+            algorithm: JoinAlgorithm::default(),
+        };
+        Optimizer::optimize_query_expression_with(join, &Lookups(lookup_cost))
+    }
+
+    fn is_lateral(expression: &QueryExpression) -> bool {
+        matches!(
+            expression,
+            QueryExpression::Lateral { .. } | QueryExpression::AdaptiveLateral { .. }
+        )
+    }
+
+    #[test]
+    fn index_seeks_make_a_for_loop_join() {
+        // 10 lookups of a quad each are cheaper than reading the 100,000 quads of ex:q
+        assert!(is_lateral(&optimize(None)), "{:?}", optimize(None));
+        assert!(is_lateral(&optimize(Some(1.))));
+    }
+
+    #[test]
+    fn costly_lookups_make_a_hash_join() {
+        // 10 lookups of a million rows' cost each are not
+        let expression = optimize(Some(1_000_000.));
+        assert!(
+            matches!(expression, QueryExpression::Join { .. }),
+            "{expression:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_lookup_costs_are_index_seeks() {
+        for cost in [f64::NAN, f64::INFINITY, -1.] {
+            let statistics = Lookups(Some(cost));
+            assert!((Estimator::new(&statistics).seek_cost() - 1.).abs() < f64::EPSILON);
         }
     }
 }
