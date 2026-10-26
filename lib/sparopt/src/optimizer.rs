@@ -12,7 +12,7 @@ use spargebra::term::{NamedNodePattern, TermPattern};
 use spargebra::vocab::sparql;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::iter::once;
 use std::rc::Rc;
 
@@ -1533,7 +1533,12 @@ impl JoinReorderer<'_> {
             if has_common_variables(&left_types, &right_types, input_types) {
                 // We plan the right side with the left side variables bound to evaluate it once per left row
                 let right_for_loop = self.reorder_joins(right.clone(), &left_types);
-                if is_fit_for_for_loop_join(&right_for_loop, input_types, &left_types) {
+                if is_fit_for_for_loop_join(
+                    &right_for_loop,
+                    input_types,
+                    &left_types,
+                    &active_graph_nodes(&left),
+                ) {
                     let right = self.reorder_joins(right, input_types);
                     let left_estimate = self.estimator.estimate(&left, input_types);
                     let for_loop_estimate = self.estimator.estimate(&right_for_loop, &left_types);
@@ -1715,12 +1720,17 @@ impl JoinReorderer<'_> {
                 .iter()
                 .copied()
                 .min_by(|a, b| {
-                    self.plan_operand(&operands[*a], input_types, input_types)
+                    self.plan_operand(&operands[*a], input_types, &HashSet::new(), input_types)
                         .estimate
                         .cardinality
                         .total_cmp(
                             &self
-                                .plan_operand(&operands[*b], input_types, input_types)
+                                .plan_operand(
+                                    &operands[*b],
+                                    input_types,
+                                    &HashSet::new(),
+                                    input_types,
+                                )
                                 .estimate
                                 .cardinality,
                         )
@@ -1784,9 +1794,15 @@ impl JoinReorderer<'_> {
         input_types: &VariableTypes,
         filters: &[FilterSelectivity],
     ) -> JoinOrder {
-        let plan = self.plan_operand(&operands[operand], input_types, input_types);
+        let plan = self.plan_operand(
+            &operands[operand],
+            input_types,
+            &HashSet::new(),
+            input_types,
+        );
         let mut state = JoinState {
             types: operands[operand].types.clone(),
+            nodes: operands[operand].nodes.clone(),
             cardinality: plan.estimate.cardinality,
             applied_filters: vec![false; filters.len()],
             is_values: matches!(operands[operand].expression, QueryExpression::Values { .. }),
@@ -1812,12 +1828,23 @@ impl JoinReorderer<'_> {
     ) -> JoinOrder {
         let state = &order.state;
         let left = Estimate::new(state.cardinality, 0.);
-        let hash_plan = self.plan_operand(&operands[operand], input_types, input_types);
-        let for_loop_plan = self.plan_operand(&operands[operand], &state.types, input_types);
+        let hash_plan = self.plan_operand(
+            &operands[operand],
+            input_types,
+            &HashSet::new(),
+            input_types,
+        );
+        let for_loop_plan =
+            self.plan_operand(&operands[operand], &state.types, &state.nodes, input_types);
         let hash_cost = hash_join_cost(left, hash_plan.estimate);
         let for_loop_cost = for_loop_join_cost(left, for_loop_plan.estimate);
         let mut new_state = JoinState {
             types: state.types.clone(),
+            nodes: state
+                .nodes
+                .union(&operands[operand].nodes)
+                .cloned()
+                .collect(),
             // The result is the same whatever the join algorithm is
             cardinality: state.cardinality * for_loop_plan.estimate.cardinality,
             applied_filters: state.applied_filters.clone(),
@@ -1865,17 +1892,19 @@ impl JoinReorderer<'_> {
         }
     }
 
-    /// Plans the operand evaluated with the variables of `bound_types` bound (cached)
+    /// Plans the operand evaluated with the variables of `bound_types` bound, those of `bound_nodes` to nodes of the
+    /// active graph (cached)
     fn plan_operand(
         &self,
         operand: &JoinOperand,
         bound_types: &VariableTypes,
+        bound_nodes: &HashSet<Variable>,
         input_types: &VariableTypes,
     ) -> Rc<OperandPlan> {
         let key = operand
             .variables
             .iter()
-            .map(|v| bound_types.get(v))
+            .map(|v| (bound_types.get(v), bound_nodes.contains(v)))
             .collect::<Vec<_>>();
         if let Some(plan) = operand.plans.borrow().get(&key) {
             return Rc::clone(plan);
@@ -1883,7 +1912,7 @@ impl JoinReorderer<'_> {
         let expression = self.reorder_joins(operand.expression.clone(), bound_types);
         let estimate = self.estimator.estimate(&expression, bound_types);
         let is_fit_for_for_loop_join = cfg!(feature = "sep-0006")
-            && is_fit_for_for_loop_join(&expression, input_types, bound_types);
+            && is_fit_for_for_loop_join(&expression, input_types, bound_types, bound_nodes);
         let plan = Rc::new(OperandPlan {
             expression,
             estimate,
@@ -1900,7 +1929,12 @@ impl JoinReorderer<'_> {
         input_types: &VariableTypes,
     ) -> (QueryExpression, VariableTypes, Estimate) {
         let mut output = self
-            .plan_operand(&operands[order.start], input_types, input_types)
+            .plan_operand(
+                &operands[order.start],
+                input_types,
+                &HashSet::new(),
+                input_types,
+            )
             .expression
             .clone();
         let mut output_types = operands[order.start].types.clone();
@@ -1912,9 +1946,14 @@ impl JoinReorderer<'_> {
                     output,
                     step.plan.expression.clone(),
                     without_adaptive_laterals(
-                        self.plan_operand(&operands[step.operand], input_types, input_types)
-                            .expression
-                            .clone(),
+                        self.plan_operand(
+                            &operands[step.operand],
+                            input_types,
+                            &HashSet::new(),
+                            input_types,
+                        )
+                        .expression
+                        .clone(),
                     ),
                     join_key_variables(&output_types, &operands[step.operand].types, input_types),
                     max_lateral_rows(step.left_cardinality),
@@ -1946,9 +1985,12 @@ struct JoinOperand {
     /// The expression as written in the query, it is planned again for each set of bound variables
     expression: QueryExpression,
     types: VariableTypes,
+    /// The variables it binds to nodes of the active graph (active_graph_nodes())
+    nodes: HashSet<Variable>,
     variables: Vec<Variable>,
-    /// The plans of the expression, keyed by the types of `variables` when it is evaluated
-    plans: RefCell<HashMap<Vec<VariableType>, Rc<OperandPlan>>>,
+    /// The plans of the expression, keyed by the types of `variables` when it is evaluated, and whether each is
+    /// bound to a node of the active graph
+    plans: RefCell<HashMap<Vec<(VariableType, bool)>, Rc<OperandPlan>>>,
 }
 
 impl JoinOperand {
@@ -1961,6 +2003,7 @@ impl JoinOperand {
             }
         });
         Self {
+            nodes: active_graph_nodes(&expression),
             expression,
             types,
             variables,
@@ -1983,6 +2026,8 @@ struct FilterSelectivity {
 #[derive(Clone)]
 struct JoinState {
     types: VariableTypes,
+    /// The variables bound to nodes of the active graph
+    nodes: HashSet<Variable>,
     cardinality: f64,
     /// The filters whose variables are all bound and that are taken into account in the cardinality
     applied_filters: Vec<bool>,
@@ -2211,10 +2256,14 @@ fn hash_join_algorithm(keys: Vec<Variable>, left: Estimate, right: Estimate) -> 
     }
 }
 
+/// Whether the expression can be evaluated once for each solution of the left side of a join, the variables of
+/// entry_types bound by that solution; entry_nodes, those of them the left side binds to nodes of the active graph
+/// (active_graph_nodes()).
 fn is_fit_for_for_loop_join(
     query_expression: &QueryExpression,
     global_input_types: &VariableTypes,
     entry_types: &VariableTypes,
+    entry_nodes: &HashSet<Variable>,
 ) -> bool {
     // TODO: think more about it
     match query_expression {
@@ -2223,11 +2272,11 @@ fn is_fit_for_for_loop_join(
             subject,
             path,
             object,
-        } => is_path_fit_for_for_loop_join(subject, path, object, entry_types),
+        } => is_path_fit_for_for_loop_join(subject, path, object, entry_types, entry_nodes),
         #[cfg(feature = "sep-0006")]
         QueryExpression::Lateral { left, right } => {
-            is_fit_for_for_loop_join(left, global_input_types, entry_types)
-                && is_fit_for_for_loop_join(right, global_input_types, entry_types)
+            is_fit_for_for_loop_join(left, global_input_types, entry_types, entry_nodes)
+                && is_fit_for_for_loop_join(right, global_input_types, entry_types, entry_nodes)
         }
         #[cfg(feature = "sep-0006")]
         QueryExpression::AdaptiveLateral {
@@ -2236,9 +2285,14 @@ fn is_fit_for_for_loop_join(
             hash_right,
             ..
         } => {
-            is_fit_for_for_loop_join(left, global_input_types, entry_types)
-                && is_fit_for_for_loop_join(right, global_input_types, entry_types)
-                && is_fit_for_for_loop_join(hash_right, global_input_types, entry_types)
+            is_fit_for_for_loop_join(left, global_input_types, entry_types, entry_nodes)
+                && is_fit_for_for_loop_join(right, global_input_types, entry_types, entry_nodes)
+                && is_fit_for_for_loop_join(
+                    hash_right,
+                    global_input_types,
+                    entry_types,
+                    entry_nodes,
+                )
         }
         QueryExpression::LeftJoin {
             left,
@@ -2246,7 +2300,7 @@ fn is_fit_for_for_loop_join(
             expression,
             ..
         } => {
-            if !is_fit_for_for_loop_join(left, global_input_types, entry_types) {
+            if !is_fit_for_for_loop_join(left, global_input_types, entry_types, entry_nodes) {
                 return false;
             }
 
@@ -2267,17 +2321,18 @@ fn is_fit_for_for_loop_join(
 
             // We don't forget the final expression
             left_types.intersect_with(right_types);
-            is_expression_fit_for_for_loop_join(expression, &left_types, entry_types)
+            is_expression_fit_for_for_loop_join(expression, &left_types, entry_types, entry_nodes)
         }
         QueryExpression::Union { inner } => inner
             .iter()
-            .all(|i| is_fit_for_for_loop_join(i, global_input_types, entry_types)),
+            .all(|i| is_fit_for_for_loop_join(i, global_input_types, entry_types, entry_nodes)),
         QueryExpression::Filter { inner, expression } => {
-            is_fit_for_for_loop_join(inner, global_input_types, entry_types)
+            is_fit_for_for_loop_join(inner, global_input_types, entry_types, entry_nodes)
                 && is_expression_fit_for_for_loop_join(
                     expression,
                     &infer_query_expression_types(inner, global_input_types.clone()),
                     entry_types,
+                    entry_nodes,
                 )
         }
         QueryExpression::Extend {
@@ -2285,16 +2340,18 @@ fn is_fit_for_for_loop_join(
             expression,
             variable,
         } => {
-            is_fit_for_for_loop_join(inner, global_input_types, entry_types)
+            is_fit_for_for_loop_join(inner, global_input_types, entry_types, entry_nodes)
                 && entry_types.get(variable) == VariableType::UNDEF
                 && is_expression_fit_for_for_loop_join(
                     expression,
                     &infer_query_expression_types(inner, global_input_types.clone()),
                     entry_types,
+                    entry_nodes,
                 )
         }
         QueryExpression::Graph { inner, graph_name } => {
-            is_fit_for_for_loop_join(inner, global_input_types, entry_types)
+            // the nodes of the left side are those of another graph than this one's
+            is_fit_for_for_loop_join(inner, global_input_types, entry_types, &HashSet::new())
                 && if let NamedNodePattern::Variable(variable) = graph_name {
                     entry_types.get(variable) == VariableType::UNDEF
                 } else {
@@ -2307,6 +2364,7 @@ fn is_fit_for_for_loop_join(
                 inner,
                 &global_input_types.restricted_to(variables),
                 &entry_types.restricted_to(variables),
+                &restricted_nodes(entry_nodes, variables),
             )
         }
         QueryExpression::Join { .. }
@@ -2325,6 +2383,7 @@ fn is_sub_query_fit_for_for_loop_join(
     query_expression: &QueryExpression,
     global_input_types: &VariableTypes,
     entry_types: &VariableTypes,
+    entry_nodes: &HashSet<Variable>,
 ) -> bool {
     match query_expression {
         QueryExpression::Extend {
@@ -2332,20 +2391,22 @@ fn is_sub_query_fit_for_for_loop_join(
             expression,
             variable,
         } => {
-            is_sub_query_fit_for_for_loop_join(inner, global_input_types, entry_types)
+            is_sub_query_fit_for_for_loop_join(inner, global_input_types, entry_types, entry_nodes)
                 && entry_types.get(variable) == VariableType::UNDEF
                 && is_expression_fit_for_for_loop_join(
                     expression,
                     &infer_query_expression_types(inner, global_input_types.clone()),
                     entry_types,
+                    entry_nodes,
                 )
         }
         QueryExpression::Filter { inner, expression } => {
-            is_sub_query_fit_for_for_loop_join(inner, global_input_types, entry_types)
+            is_sub_query_fit_for_for_loop_join(inner, global_input_types, entry_types, entry_nodes)
                 && is_expression_fit_for_for_loop_join(
                     expression,
                     &infer_query_expression_types(inner, global_input_types.clone()),
                     entry_types,
+                    entry_nodes,
                 )
         }
         QueryExpression::Group {
@@ -2371,9 +2432,15 @@ fn is_sub_query_fit_for_for_loop_join(
                 inner,
                 &global_input_types.restricted_to(variables),
                 &entry_types.restricted_to(variables),
+                &restricted_nodes(entry_nodes, variables),
             )
         }
-        _ => is_fit_for_for_loop_join(query_expression, global_input_types, entry_types),
+        _ => is_fit_for_for_loop_join(
+            query_expression,
+            global_input_types,
+            entry_types,
+            entry_nodes,
+        ),
     }
 }
 
@@ -2382,16 +2449,98 @@ fn is_path_fit_for_for_loop_join(
     path: &PropertyPathExpression,
     object: &TermPattern,
     entry_types: &VariableTypes,
+    entry_nodes: &HashSet<Variable>,
 ) -> bool {
     // We don't want to set the left or right side of a zero-length path from
     // the input because it could be returned even if it is not a node in the
-    // active graph.
+    // active graph: only when the input binds it to such a node, as a triple
+    // pattern of the active graph does. A path of one step at least returns
+    // nodes of the graph only, whatever the input binds.
     if let (TermPattern::Variable(subject), TermPattern::Variable(object)) = (subject, object) {
-        can_path_match_zero_length(path)
-            && entry_types.get(subject) == VariableType::UNDEF
-            && entry_types.get(object) == VariableType::UNDEF
+        let unbound_or_node = |variable: &Variable| {
+            entry_types.get(variable) == VariableType::UNDEF || entry_nodes.contains(variable)
+        };
+        !can_path_match_zero_length(path) || (unbound_or_node(subject) && unbound_or_node(object))
     } else {
         true
+    }
+}
+
+/// The nodes of entry_nodes among variables
+fn restricted_nodes(entry_nodes: &HashSet<Variable>, variables: &[Variable]) -> HashSet<Variable> {
+    entry_nodes
+        .iter()
+        .filter(|variable| variables.contains(variable))
+        .cloned()
+        .collect()
+}
+
+/// The variables the expression binds in each of its solutions to a subject or an object of a triple of the active
+/// graph: those of its quad patterns without a graph of their own, through joins, the left sides of OPTIONALs and
+/// MINUSes, FILTERs, BINDs of other variables and every branch of a UNION, but not into a GRAPH.
+fn active_graph_nodes(query_expression: &QueryExpression) -> HashSet<Variable> {
+    match query_expression {
+        QueryExpression::QuadPattern {
+            subject,
+            object,
+            graph_name: None,
+            ..
+        } => [subject, object]
+            .into_iter()
+            .filter_map(|term| {
+                if let TermPattern::Variable(variable) = term {
+                    Some(variable.clone())
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        QueryExpression::Join { left, right, .. } => {
+            let mut nodes = active_graph_nodes(left);
+            nodes.extend(active_graph_nodes(right));
+            nodes
+        }
+        #[cfg(feature = "sep-0006")]
+        QueryExpression::Lateral { left, right }
+        | QueryExpression::AdaptiveLateral { left, right, .. } => {
+            let mut nodes = active_graph_nodes(left);
+            nodes.extend(active_graph_nodes(right));
+            nodes
+        }
+        QueryExpression::LeftJoin { left, .. } | QueryExpression::Minus { left, .. } => {
+            active_graph_nodes(left)
+        }
+        QueryExpression::Filter { inner, .. }
+        | QueryExpression::OrderBy { inner, .. }
+        | QueryExpression::Distinct { inner }
+        | QueryExpression::Reduced { inner }
+        | QueryExpression::Slice { inner, .. } => active_graph_nodes(inner),
+        QueryExpression::Extend {
+            inner, variable, ..
+        } => {
+            let mut nodes = active_graph_nodes(inner);
+            nodes.remove(variable);
+            nodes
+        }
+        QueryExpression::Project { inner, variables } => {
+            restricted_nodes(&active_graph_nodes(inner), variables)
+        }
+        QueryExpression::Union { inner } => {
+            let mut branches = inner.iter().map(active_graph_nodes);
+            let Some(mut nodes) = branches.next() else {
+                return HashSet::new();
+            };
+            for branch in branches {
+                nodes.retain(|variable| branch.contains(variable));
+            }
+            nodes
+        }
+        QueryExpression::QuadPattern { .. }
+        | QueryExpression::Path { .. }
+        | QueryExpression::Graph { .. }
+        | QueryExpression::Values { .. }
+        | QueryExpression::Group { .. }
+        | QueryExpression::Service { .. } => HashSet::new(),
     }
 }
 
@@ -2437,6 +2586,7 @@ fn is_expression_fit_for_for_loop_join(
     expression: &Expression,
     input_types: &VariableTypes,
     entry_types: &VariableTypes,
+    entry_nodes: &HashSet<Variable>,
 ) -> bool {
     match expression {
         Expression::NamedNode(_) | Expression::Literal(_) => true,
@@ -2448,13 +2598,15 @@ fn is_expression_fit_for_for_loop_join(
         | Expression::Coalesce(inner)
         | Expression::FunctionCall(_, inner) => inner
             .iter()
-            .all(|e| is_expression_fit_for_for_loop_join(e, input_types, entry_types)),
+            .all(|e| is_expression_fit_for_for_loop_join(e, input_types, entry_types, entry_nodes)),
         Expression::If(a, b, c) => {
-            is_expression_fit_for_for_loop_join(a, input_types, entry_types)
-                && is_expression_fit_for_for_loop_join(b, input_types, entry_types)
-                && is_expression_fit_for_for_loop_join(c, input_types, entry_types)
+            is_expression_fit_for_for_loop_join(a, input_types, entry_types, entry_nodes)
+                && is_expression_fit_for_for_loop_join(b, input_types, entry_types, entry_nodes)
+                && is_expression_fit_for_for_loop_join(c, input_types, entry_types, entry_nodes)
         }
-        Expression::Exists(inner) => is_fit_for_for_loop_join(inner, input_types, entry_types),
+        Expression::Exists(inner) => {
+            is_fit_for_for_loop_join(inner, input_types, entry_types, entry_nodes)
+        }
     }
 }
 
