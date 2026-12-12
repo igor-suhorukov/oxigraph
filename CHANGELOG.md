@@ -11,6 +11,7 @@
 
 ### Changed
 - `sparopt`: inner hash joins now build the hash table from the input estimated to have fewer rows.
+- SPARQL: when input sizes and bound lookups have usable estimates, the optimizer compares the estimated work of a hash join with repeated index lookups when planning joins and `OPTIONAL` patterns. It keeps the existing join heuristics when statistics or operator selectivity estimates are missing.
 - Rust: `TextPosition::column` in `oxttl`, `oxrdfio`, `spargebra`, and `sparesults` counts UTF-8 bytes from the start of the line. This replaces code-point columns in the previous parsers.
 - Rust: Serializer builders now validate prefix mappings in `with_prefix`. The format-specific methods return `TurtlePrefixError` for Turtle and TriG, `RdfXmlPrefixError` for RDF/XML, and `JsonLdPrefixError` for JSON-LD. `RdfSerializer::with_prefix` now applies JSON-LD prefix mappings and maps format-specific errors to `RdfPrefixError`.
 - Rust: RDF canonicalization moved to `oxrdfcanon`. Use `RdfCanonicalizer` to canonicalize quads or triples and to compute blank node mappings.
@@ -29,6 +30,7 @@
 - `sparopt`: the type inference of sub-queries no longer drops the input bindings, which made the joins after a `LATERAL` sub-query lose their keys.
 - `sparopt`: OPTIONAL patterns nested in other OPTIONAL patterns can be evaluated with for-loop left joins.
 - `sparopt`: when a join becomes a for-loop join, its right side is ordered knowing the variables bound by its left side, as for `LATERAL` and `OPTIONAL`. A `UNION` or a group with a `FILTER` joined with another pattern no longer scans the same pattern again for each row of the left side (#1951).
+- SPARQL XML results: a list of solutions ending before the `</results>` and `</sparql>` closing tags, or followed by text after `</sparql>`, is now a syntax error. The parser returned the solutions read so far as if the document were complete.
 
 
 # [0.5.7] - 2026-04-19

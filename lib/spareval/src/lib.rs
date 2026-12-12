@@ -469,7 +469,7 @@ impl QueryEvaluator {
     /// use oxrdf::{Dataset, GraphName, Literal, NamedNode, Quad};
     /// use spareval::{DeleteInsertQuad, QueryEvaluator};
     /// use spargebra::SparqlParser;
-    /// use spargebra::update::GraphUpdateOperation;
+    /// use spargebra::update::UpdateOperation;
     ///
     /// let ex = NamedNode::new("http://example.com")?;
     /// let dataset = Dataset::from_iter([Quad::new(
@@ -481,11 +481,11 @@ impl QueryEvaluator {
     /// let update = SparqlParser::new().parse_update(
     ///     "DELETE { ?s ?p ?o } INSERT { ?s ?p ?o2 } WHERE { ?s ?p ?o BIND(?o +1 AS ?o2) }",
     /// )?;
-    /// let GraphUpdateOperation::DeleteInsert(operation) = &update.operations[0] else {
+    /// let UpdateOperation::DeleteInsert(operation) = &update.operations[0] else {
     ///     unreachable!()
     /// };
     /// let results = QueryEvaluator::new()
-    ///     .prepare_delete_insert(&operation, None)
+    ///     .prepare_delete_insert(operation)
     ///     .execute(&dataset)?
     ///     .collect::<Result<Vec<_>, _>>()?;
     /// assert_eq!(
@@ -510,13 +510,11 @@ impl QueryEvaluator {
     pub fn prepare_delete_insert<'a>(
         &'a self,
         operation: &'a DeleteInsertOperation,
-        base_iri: Option<&'a Iri<OxString>>,
     ) -> PreparedDeleteInsertUpdate<'a> {
         let dataset = operation.using.clone().map(Into::into).unwrap_or_default();
         PreparedDeleteInsertUpdate {
             evaluator: self,
             operation,
-            base_iri,
             dataset,
         }
     }
@@ -766,7 +764,7 @@ impl PreparedQuery<'_> {
 /// use oxrdf::{Dataset, GraphName, Literal, NamedNode, Quad};
 /// use spareval::{DeleteInsertQuad, QueryEvaluator};
 /// use spargebra::SparqlParser;
-/// use spargebra::update::GraphUpdateOperation;
+/// use spargebra::update::UpdateOperation;
 ///
 /// let ex = NamedNode::new("http://example.com")?;
 /// let dataset = Dataset::from_iter([Quad::new(
@@ -778,11 +776,11 @@ impl PreparedQuery<'_> {
 /// let update = SparqlParser::new().parse_update(
 ///     "DELETE { ?s ?p ?o } INSERT { ?s ?p ?o2 } WHERE { ?s ?p ?o BIND(?o +1 AS ?o2) }",
 /// )?;
-/// let GraphUpdateOperation::DeleteInsert(operation) = &update.operations[0] else {
+/// let UpdateOperation::DeleteInsert(operation) = &update.operations[0] else {
 ///     unreachable!()
 /// };
 /// let results = QueryEvaluator::new()
-///     .prepare_delete_insert(&operation, None)
+///     .prepare_delete_insert(operation)
 ///     .execute(&dataset)?
 ///     .collect::<Result<Vec<_>, _>>()?;
 /// assert_eq!(
@@ -809,7 +807,6 @@ impl PreparedQuery<'_> {
 pub struct PreparedDeleteInsertUpdate<'a> {
     evaluator: &'a QueryEvaluator,
     operation: &'a DeleteInsertOperation,
-    base_iri: Option<&'a Iri<OxString>>,
     dataset: QueryDatasetSpecification,
 }
 
@@ -839,7 +836,12 @@ impl<'a> PreparedDeleteInsertUpdate<'a> {
         }
         let (solutions, _) = self
             .evaluator
-            .simple_evaluator(dataset, self.dataset, self.base_iri, false)?
+            .simple_evaluator(
+                dataset,
+                self.dataset,
+                self.operation.base_iri.as_ref(),
+                false,
+            )?
             .evaluate_select(&pattern, []);
         Ok(DeleteInsertIter::new(
             solutions?,
