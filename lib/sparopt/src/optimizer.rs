@@ -13,7 +13,7 @@ use spargebra::vocab::sparql;
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::min;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub struct Optimizer;
 
@@ -116,7 +116,7 @@ impl Optimizer {
                 if expression_type == VariableType::UNDEF {
                     QueryExpression::empty()
                 } else {
-                    QueryExpression::filter(inner, expression)
+                    Self::merge_same_term_variables(inner, expression, &inner_types, input_types)
                 }
             }
             QueryExpression::Union { inner } => QueryExpression::union_all(
@@ -189,6 +189,86 @@ impl Optimizer {
                 query_expression
             }
         }
+    }
+
+    /// Turn term identity into a shared variable before looking for connected joins.
+    fn merge_same_term_variables(
+        mut inner: QueryExpression,
+        mut expression: Expression,
+        inner_types: &VariableTypes,
+        input_types: &VariableTypes,
+    ) -> QueryExpression {
+        fn same_term_variables(filter: &Expression) -> Option<(&Variable, &Variable)> {
+            let Expression::FunctionCall(name, args) = filter else {
+                return None;
+            };
+            let [Expression::Variable(a), Expression::Variable(b)] = args.as_slice() else {
+                return None;
+            };
+            (*name == sparql::SAME_TERM).then_some((a, b))
+        }
+
+        let filters = if let Expression::And(filters) = &expression {
+            filters.as_slice()
+        } else {
+            std::slice::from_ref(&expression)
+        };
+        let mut variables = Vec::new();
+        if !filters.iter().any(|f| same_term_variables(f).is_some())
+            || !collect_bgp_variables(&mut inner, &mut variables)
+        {
+            return QueryExpression::filter(inner, expression);
+        }
+
+        let mut aliases = BTreeMap::new();
+        let mut merge = |filter: &Expression| {
+            let Some((a, b)) = same_term_variables(filter) else {
+                return false;
+            };
+            if inner_types.get(a).undef
+                || inner_types.get(b).undef
+                || input_types.get(a) != VariableType::UNDEF
+                || input_types.get(b) != VariableType::UNDEF
+            {
+                return false;
+            }
+            // Keep one representative for each chain of equal variables.
+            let a = aliases.get(a).unwrap_or(a);
+            let b = aliases.get(b).unwrap_or(b);
+            if a != b {
+                let (keep, replace) = if a < b {
+                    (a.clone(), b.clone())
+                } else {
+                    (b.clone(), a.clone())
+                };
+                for target in aliases.values_mut() {
+                    if *target == replace {
+                        target.clone_from(&keep);
+                    }
+                }
+                aliases.insert(replace, keep);
+            }
+            true
+        };
+        // Only top-level conjuncts must hold for every solution.
+        if let Expression::And(filters) = &mut expression {
+            filters.retain(|filter| !merge(filter));
+            if filters.is_empty() {
+                expression = true.into();
+            }
+        } else if merge(&expression) {
+            expression = true.into();
+        }
+        for variable in variables {
+            if let Some(target) = aliases.get(variable) {
+                variable.clone_from(target);
+            }
+        }
+        // Restore both names for projections, other filters and enclosing patterns.
+        for (variable, target) in aliases {
+            inner = QueryExpression::extend(inner, variable, Expression::Variable(target));
+        }
+        QueryExpression::filter(inner, expression)
     }
 
     fn normalize_expression(expression: Expression, types: &VariableTypes) -> Expression {
@@ -859,8 +939,28 @@ impl<S: Statistics + ?Sized> JoinReorderer<'_, S> {
                 // We flatten the join operation
                 let mut to_reorder = Vec::new();
                 let mut not_reordered = Vec::new();
+                let mut lifted = Vec::new();
                 let mut todo = vec![*right, *left];
-                while let Some(e) = todo.pop() {
+                while let Some(mut e) = todo.pop() {
+                    if can_lift_join_expressions(&e, to_reorder.iter().chain(&todo), input_types) {
+                        // Keep the order of dependent BINDs and filters when rebuilding the plan.
+                        loop {
+                            if let QueryExpression::Filter { inner, expression } = e {
+                                lifted.push((None, expression));
+                                e = *inner;
+                            } else if let QueryExpression::Extend {
+                                inner,
+                                variable,
+                                expression,
+                            } = e
+                            {
+                                lifted.push((Some(variable), expression));
+                                e = *inner;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                     if let QueryExpression::Join { left, right, .. } = e {
                         todo.push(*right);
                         todo.push(*left);
@@ -931,8 +1031,7 @@ impl<S: Statistics + ?Sized> JoinReorderer<'_, S> {
                         // existing greedy path. Search the ordering of larger groups.
                         if component.len() > 2
                             && component.iter().all(|id| estimates[*id].is_data_based)
-                        {
-                            if let Some(plan) = (JoinOrderSearch {
+                            && let Some(plan) = (JoinOrderSearch {
                                 reorderer: self,
                                 operands: &to_reorder,
                                 originals: &not_reordered,
@@ -941,16 +1040,15 @@ impl<S: Statistics + ?Sized> JoinReorderer<'_, S> {
                                 input_types,
                             })
                             .search(&component)
-                            {
-                                not_yet_reordered_ids = unseen;
-                                output_cartesian_product_joins.push(self.build_join_order(
-                                    plan,
-                                    &to_reorder,
-                                    &mut not_reordered,
-                                    input_types,
-                                ));
-                                continue;
-                            }
+                        {
+                            not_yet_reordered_ids = unseen;
+                            output_cartesian_product_joins.push(self.build_join_order(
+                                plan,
+                                &to_reorder,
+                                &mut not_reordered,
+                                input_types,
+                            ));
+                            continue;
                         }
                     }
                     not_yet_reordered_ids[next_entry_id] = false; // It's now done
@@ -1082,7 +1180,7 @@ impl<S: Statistics + ?Sized> JoinReorderer<'_, S> {
                     }
                     output_cartesian_product_joins.push(output);
                 }
-                output_cartesian_product_joins
+                let mut output = output_cartesian_product_joins
                     .into_iter()
                     .reduce(|left, right| {
                         let keys = join_key_variables(
@@ -1094,7 +1192,16 @@ impl<S: Statistics + ?Sized> JoinReorderer<'_, S> {
                         let right_rows = estimate(&right, input_types, self.statistics).rows;
                         hash_join(left, left_rows, right, right_rows, keys)
                     })
-                    .unwrap()
+                    .unwrap();
+                for (variable, expression) in lifted.into_iter().rev() {
+                    output = if let Some(variable) = variable {
+                        QueryExpression::extend(output, variable, expression)
+                    } else {
+                        // push_filters will put this back as soon as its inputs are available.
+                        QueryExpression::filter(output, expression)
+                    };
+                }
+                output
             }
             #[cfg(feature = "sep-0006")]
             QueryExpression::Lateral { left, right } => {
@@ -1317,21 +1424,20 @@ impl<S: Statistics + ?Sized> JoinReorderer<'_, S> {
             let left_types = infer_query_expression_types(&output, input_types.clone());
             let original = originals[id].take();
             #[cfg(feature = "sep-0006")]
-            if use_for_loop {
-                if let Some(bound) =
+            if use_for_loop
+                && let Some(bound) =
                     self.for_loop_plan(&operands[id], original.as_ref(), input_types, &left_types)
-                {
-                    output = QueryExpression::lateral(
-                        output,
-                        self.plan_for_loop_join_right(
-                            bound.into_owned(),
-                            original,
-                            input_types,
-                            &left_types,
-                        ),
-                    );
-                    continue;
-                }
+            {
+                output = QueryExpression::lateral(
+                    output,
+                    self.plan_for_loop_join_right(
+                        bound.into_owned(),
+                        original,
+                        input_types,
+                        &left_types,
+                    ),
+                );
+                continue;
             }
             #[cfg(not(feature = "sep-0006"))]
             let _: bool = use_for_loop;
@@ -1362,12 +1468,12 @@ impl<S: Statistics + ?Sized> JoinReorderer<'_, S> {
         if !cfg!(feature = "sep-0006") {
             return None;
         }
-        if let Some(original) = original {
-            if is_for_loop_join_candidate(original) {
-                let bound = self.reorder_joins(original.clone(), left_types, false);
-                if is_fit_for_for_loop_join(&bound, input_types, left_types) {
-                    return Some(Cow::Owned(bound));
-                }
+        if let Some(original) = original
+            && is_for_loop_join_candidate(original)
+        {
+            let bound = self.reorder_joins(original.clone(), left_types, false);
+            if is_fit_for_for_loop_join(&bound, input_types, left_types) {
+                return Some(Cow::Owned(bound));
             }
         }
         is_fit_for_for_loop_join(planned, input_types, left_types).then_some(Cow::Borrowed(planned))
@@ -1654,6 +1760,84 @@ impl<S: Statistics + ?Sized> JoinOrderSearch<'_, '_, S> {
     }
 }
 
+/// Only lift expressions when doing so exposes more operands to join ordering.
+/// In particular a filter on a single scan keeps its selectivity estimate.
+fn can_lift_join_expressions<'a>(
+    operand: &QueryExpression,
+    others: impl Iterator<Item = &'a QueryExpression>,
+    input_types: &VariableTypes,
+) -> bool {
+    let (QueryExpression::Filter { inner, .. } | QueryExpression::Extend { inner, .. }) = operand
+    else {
+        return false;
+    };
+    let mut base = inner.as_ref();
+    while let QueryExpression::Filter { inner, .. } | QueryExpression::Extend { inner, .. } = base {
+        base = inner;
+    }
+    if !matches!(base, QueryExpression::Join { .. }) {
+        return false;
+    }
+
+    let mut other_types = input_types.clone();
+    for other in others {
+        other_types.intersect_with(infer_query_expression_types(other, input_types.clone()));
+    }
+    let mut current = operand;
+    loop {
+        let (inner, expression) = match current {
+            QueryExpression::Filter { inner, expression } => (inner, expression),
+            QueryExpression::Extend {
+                inner,
+                variable,
+                expression,
+            } => {
+                // If another operand binds the target, it must remain a join key.
+                if other_types.get(variable) != VariableType::UNDEF {
+                    return false;
+                }
+                (inner, expression)
+            }
+            _ => return true,
+        };
+        // A tentative for-loop plan includes bindings from the left side. Only
+        // bindings guaranteed by this operand count when deciding to lift.
+        let inner_types = infer_query_expression_types(inner, VariableTypes::default());
+        if !can_lift_expression(expression, &inner_types, &other_types) {
+            return false;
+        }
+        current = inner;
+    }
+}
+
+/// A join can duplicate rows. Avoid evaluating volatile functions once per copy,
+/// and keep correlated EXISTS expressions in their original scope.
+fn can_lift_expression(
+    expression: &Expression,
+    inner_types: &VariableTypes,
+    other_types: &VariableTypes,
+) -> bool {
+    let can_lift = |e| can_lift_expression(e, inner_types, other_types);
+    match expression {
+        Expression::NamedNode(_) | Expression::Literal(_) => true,
+        // Joining first must not fill a previously unbound input.
+        Expression::Variable(v) | Expression::Bound(v) => {
+            !inner_types.get(v).undef || other_types.get(v) == VariableType::UNDEF
+        }
+        Expression::Exists(_) => false,
+        Expression::Or(args) | Expression::And(args) | Expression::Coalesce(args) => {
+            args.iter().all(can_lift)
+        }
+        Expression::If(a, b, c) => can_lift(a) && can_lift(b) && can_lift(c),
+        Expression::FunctionCall(name, args) => {
+            // Unknown functions (including extension functions) have type ANY.
+            ![sparql::RAND, sparql::UUID, sparql::STRUUID, sparql::BNODE].contains(name)
+                && infer_expression_type(expression, inner_types) != VariableType::ANY
+                && args.iter().all(can_lift)
+        }
+    }
+}
+
 fn is_fit_for_for_loop_join(
     query_expression: &QueryExpression,
     global_input_types: &VariableTypes,
@@ -1874,6 +2058,40 @@ fn is_expression_fit_for_for_loop_join(
     }
 }
 
+/// Collect every occurrence before renaming so we can decline the entire rewrite
+/// if we encounter a different scope or an operator such as OPTIONAL.
+fn collect_bgp_variables<'a>(
+    pattern: &'a mut QueryExpression,
+    variables: &mut Vec<&'a mut Variable>,
+) -> bool {
+    if let QueryExpression::Join { left, right, .. } = pattern {
+        return collect_bgp_variables(left, variables) && collect_bgp_variables(right, variables);
+    }
+    let QueryExpression::QuadPattern {
+        subject,
+        predicate,
+        object,
+        graph_name: None,
+    } = pattern
+    else {
+        return false;
+    };
+    for term in [subject, object] {
+        // A new binding could produce an invalid triple term during an index lookup.
+        #[cfg(feature = "sparql-12")]
+        if let TermPattern::Triple(_) = term {
+            return false;
+        }
+        if let TermPattern::Variable(v) = term {
+            variables.push(v);
+        }
+    }
+    if let NamedNodePattern::Variable(v) = predicate {
+        variables.push(v);
+    }
+    true
+}
+
 fn has_common_variables(
     left: &VariableTypes,
     right: &VariableTypes,
@@ -1895,7 +2113,6 @@ fn join_keys<'a>(
     right: &'a VariableTypes,
     input_types: &'a VariableTypes,
 ) -> impl Iterator<Item = &'a Variable> {
-    // TODO: we should be smart and count as shared variables FILTER(?a = ?b)
     left.iter()
         .filter(|(variable, left_type)| {
             !left_type.undef && !right.get(variable).undef && input_types.get(variable).undef
@@ -2041,15 +2258,15 @@ fn estimate_plan<const HEURISTIC_ROWS_ONLY: bool>(
                 is_named_node_pattern_bound(predicate, input_types),
                 is_term_pattern_bound(object, input_types),
             );
-            if let NamedNodePattern::NamedNode(predicate) = predicate {
-                if *predicate == rdf::TYPE {
-                    size = size.saturating_add(1);
-                }
+            if let NamedNodePattern::NamedNode(predicate) = predicate
+                && *predicate == rdf::TYPE
+            {
+                size = size.saturating_add(1);
             }
-            if let Some(graph_name) = graph_name {
-                if !is_named_node_pattern_bound(graph_name, input_types) {
-                    size = size.saturating_mul(100);
-                }
+            if let Some(graph_name) = graph_name
+                && !is_named_node_pattern_bound(graph_name, input_types)
+            {
+                size = size.saturating_mul(100);
             }
             Estimate::scan(size)
         }

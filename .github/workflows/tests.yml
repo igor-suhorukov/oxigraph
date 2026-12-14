@@ -47,7 +47,7 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/setup-rust
         with:
-          version: 1.95.0
+          version: 1.100.1
           component: clippy
       - run: cargo clippy --all-targets -- -D warnings -D clippy::all
         working-directory: ./lib/oxsdatatypes
@@ -111,7 +111,7 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/setup-rust
         with:
-          version: 1.95.0
+          version: 1.100.1
           target: wasm32-unknown-unknown
           component: clippy
       - run: cargo clippy --lib --tests --target wasm32-unknown-unknown --no-default-features -- -D warnings -D clippy::all
@@ -128,7 +128,7 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/setup-rust
         with:
-          version: 1.95.0
+          version: 1.100.1
           target: wasm32-wasip1
           component: clippy
       - run: cargo clippy --lib --tests --target wasm32-wasip1 -- -D warnings -D clippy::all
@@ -145,7 +145,7 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/setup-rust
         with:
-          version: 1.95.0
+          version: 1.100.1
           target: wasm32-unknown-emscripten
           component: clippy
       - run: cargo clippy --lib --tests --target wasm32-unknown-emscripten -- -D warnings -D clippy::all
@@ -162,7 +162,7 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/setup-rust
         with:
-          version: 1.95.0
+          version: 1.100.1
           target: wasm32-unknown-unknown
           component: clippy
       - run: cargo clippy --lib --tests --target wasm32-unknown-unknown --features oxsdatatypes/custom-now -- -D warnings -D clippy::all
@@ -327,7 +327,7 @@ jobs:
           persist-credentials: false
       - uses: $/.github/actions/setup-rust
         with:
-          version: 1.95.0
+          version: 1.100.1
       - run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -504,12 +504,12 @@ jobs:
           submodules: true
           persist-credentials: false
       - uses: $/.github/actions/setup-rust
-      - uses: actions/cache@v6.1.0
+      - uses: actions/cache/restore@v6.1.0
         with:
           path: lib/oxigraph/benches/data
-          key: bench-data-${{ hashFiles('lib/oxigraph/benches/data') }}
+          key: bench-data-content-
           restore-keys: |
-            bench-data
+            bench-data-
       - uses: taiki-e/install-action@v2.90.8
         with: { tool: cargo-codspeed }
       - run: cargo codspeed build -p oxigraph --features http-client-native-tls
@@ -517,25 +517,10 @@ jobs:
         with:
           run: cargo codspeed run
           mode: simulation
-
-  codspeed_testsuite:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/cache/save@v6.1.0
         with:
-          submodules: true
-          persist-credentials: false
-      - uses: $/.github/actions/setup-rust
-      - uses: taiki-e/install-action@v2.90.8
-        with: { tool: cargo-codspeed }
-      - run: cargo codspeed build -p oxigraph-testsuite
-      - uses: CodSpeedHQ/action@v5.8.0
-        with:
-          run: cargo codspeed run
-          mode: simulation
+          path: lib/oxigraph/benches/data
+          key: bench-data-content-${{ hashFiles('lib/oxigraph/benches/data') }}
 
   codecov:
     runs-on: ubuntu-latest

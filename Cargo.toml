@@ -27,7 +27,7 @@ version = "0.6.0-dev"
 authors = ["Tpt <thomas@pellissier-tanon.fr>"]
 license = "MIT OR Apache-2.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.99"
 
 [workspace.dependencies]
 anyhow = "1.0.72"
@@ -54,7 +54,8 @@ hex = "0.4"
 js-sys = "0.3.98"
 json-event-parser = "0.3.0"
 libc = "0.2.155"
-logos = "0.16"
+# MSRV resolution can pair an older Logos with logos-derive 0.16.2, which requires Lexer::is_prefix.
+logos = "0.16.2"
 md-5 = ">=0.10,<0.12"
 memchr = "2.6"
 oxhttp = "0.3"
@@ -76,6 +77,7 @@ serde_json = "1.0.120"
 sha1 = ">=0.10,<0.12"
 sha2 = ">=0.10,<0.12"
 siphasher = ">=0.3.10, <2.0"
+tar = { version = "0.4", default-features = false }
 tempfile = "3.1"
 thiserror = ">=1.0.50, <3.0"
 time = "0.3"
